@@ -1,5 +1,11 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
-python video_engine.py
+
+if not exist ".venv\Scripts\python.exe" (
+    echo ERROR: .venv not found. Run install.bat first.
+    pause
+    exit /b 1
+)
+
+".venv\Scripts\python.exe" video_engine.py
 pause
