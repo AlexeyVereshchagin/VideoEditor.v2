@@ -34,6 +34,7 @@ import numpy as np
 
 from settings import (AppSettings, SettingsStore, project_state_path, CACHE_DIR, PROJECTS_DIR,
                       AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, IMAGE_EXTENSIONS)
+from history import History, undoable
 from video_engine import (Fragment, Marker, Timeline, TimelineWidget, VideoWidget,
                           VideoEngine, WaveformData, MPV_AVAILABLE, AV_AVAILABLE)
 from Pauses import (PauseInterval, PauseMarking, find_pauses, make_pause_markings,
@@ -856,10 +857,9 @@ class MainWindow(QMainWindow):
         self.base_fragments: list[Fragment] = []
         self.layers = [_default_layer(i) for i in range(10)]
         self.current_class = 0
-        self._history: list[dict] = []
-        self._redo: list[dict] = []
-        # По заданию глубина undo/redo не ограничена; каждое действие
-        # хранит отдельный снимок модели проекта.
+        # Глубина undo/redo не ограничена (см. history.py).
+        self.history = History(self._capture_state, self._restore_state,
+                               self._history_key, self._update_undo_actions)
         self._replacement_provider: Callable[[dict], Any] | None = None
         self._audio_cache: tuple[np.ndarray, int] | None = None
         self._embedding_cache: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
@@ -1157,6 +1157,7 @@ class MainWindow(QMainWindow):
         edit_menu = bar.addMenu("Правка")
         self.undo_action = self._action(edit_menu, "↶ Отменить", self.undo, "Ctrl+Z")
         self.redo_action = self._action(edit_menu, "↷ Вернуть", self.redo, "Ctrl+Y")
+        self.redo_action.setShortcuts(["Ctrl+Y", "Ctrl+Shift+Z"])
         self._action(edit_menu, "✖ Снять все пометки класса", self.clear_class_marks)
 
         playback_menu = bar.addMenu("Воспроизведение")
@@ -1306,7 +1307,7 @@ class MainWindow(QMainWindow):
             if not self._save_before_switch():
                 return False
             self.engine.stop()
-            self._history.clear(); self._redo.clear()
+            self.history.clear()
             self._project_path = None
             self._saved_project_fingerprint = None
             self.media_path = str(p)
@@ -1543,6 +1544,7 @@ class MainWindow(QMainWindow):
         if self.media_path:
             self.save_annotations()
         self.engine.stop()
+        self.history.clear()
         self.timeline.clear(); self.timeline_widget.set_waveform(None)
         self.media_path = None; self.media_duration_ms = 0.0; self.cursor_ms = 0.0
         self._project_path = None; self._saved_project_fingerprint = None
@@ -1571,7 +1573,7 @@ class MainWindow(QMainWindow):
         self.layers = [_default_layer(i) for i in range(10)]
         self.base_fragments = []
         self.current_class = 0; self.settings.last_position_ms = 0.0
-        self._history.clear(); self._redo.clear()
+        self.history.clear()
         self.open_media(path, ask_prepare=True)
 
     def _state_fingerprint(self):
@@ -1695,46 +1697,75 @@ class MainWindow(QMainWindow):
                                  for m in self.layers[self.current_class]["marks_ms"]]
         self.timeline_widget.update()
 
-    def _push_history(self, label: str):
-        snapshot = {"label": label, "classes": copy.deepcopy(self.layers),
-                    "current_class": self.current_class,
-                    "base_fragments": [f.copy() for f in self.base_fragments]}
-        self._history.append(snapshot)
-        self._redo.clear(); self._update_undo_actions()
+    # --- undo / redo -------------------------------------------------------
+    def _capture_state(self) -> dict:
+        return {"classes": self.layers, "current_class": self.current_class,
+                "base_fragments": self.base_fragments,
+                "cluster_report": self.cluster_report,
+                "visible_cluster_id": self.visible_cluster_id,
+                "similar_group": self.similar_group}
+
+    def _history_key(self, state: dict) -> str:
+        """Только то, изменение чего считается операцией."""
+        default = _default_meta()
+        classes = [{"name": layer["name"], "marks": layer["marks_ms"],
+                    # Пустые metadata создаются простым чтением — это не правка.
+                    "fragments": {k: v for k, v in layer["fragments"].items() if v != default}}
+                   for layer in state["classes"]]
+        return json.dumps([classes, [self._fragment_to_json(f) for f in state["base_fragments"]],
+                           repr(state["cluster_report"]), repr(state["similar_group"])],
+                          ensure_ascii=False, sort_keys=True, default=str)
+
+    def _restore_state(self, state: dict):
+        sequence_changed = ([self._fragment_to_json(f) for f in state["base_fragments"]] !=
+                            [self._fragment_to_json(f) for f in self.base_fragments])
+        self.layers = state["classes"]; self.current_class = state["current_class"]
+        self.base_fragments = state["base_fragments"]
+        self.cluster_report = state["cluster_report"]
+        self.visible_cluster_id = state["visible_cluster_id"]
+        self.similar_group = state["similar_group"]
+        self.timeline.highlights = [h for h in self.timeline.highlights if h.label != "similar"]
+        if self.similar_group:
+            for p in self.similar_group.pieces:
+                self.timeline.add_highlight(p.start_ms / 1000.0, p.end_ms / 1000.0,
+                                            self.similar_group.color, False, "similar")
+        if self.cluster_panel:
+            report = self.cluster_report
+            self.cluster_panel.set_report(f"Кластеров: {len(report.clusters)}" if report else "")
+        self.media_duration_ms = self._base_duration() * 1000.0
+        self._sync_class_header()
+        self._rebuild_engine_timeline()
+        if sequence_changed:
+            self._audio_cache = None; self._pause_display_threshold_fraction = None; self._embedding_cache = None
+            self.timeline_widget.set_waveform(self._build_project_waveform())
+            self.video_placeholder.setVisible(not any(
+                Path(f.source).suffix.lower() in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS
+                for f in self.base_fragments))
+            self.set_cursor_ms(self.cursor_ms)
+        self.timeline_widget.update()
+        self._update_fragment_panel(); self._update_status()
 
     def undo(self):
-        if not self._history: return
-        current = {"classes": copy.deepcopy(self.layers), "current_class": self.current_class,
-                   "base_fragments": [f.copy() for f in self.base_fragments]}
-        self._redo.append(current)
-        snap = self._history.pop()
-        self.layers = snap["classes"]; self.current_class = snap["current_class"]
-        if "base_fragments" in snap: self.base_fragments = [f.copy() for f in snap["base_fragments"]]
-        self.media_duration_ms = self._base_duration() * 1000.0
-        self.class_combo.setCurrentIndex(self.current_class)
-        self.class_name.setText(self.layers[self.current_class]["name"])
-        self._audio_cache = None; self._pause_display_threshold_fraction = None; self._embedding_cache = None
-        self._rebuild_engine_timeline(); self.timeline_widget.set_waveform(self._build_project_waveform())
-        self._update_fragment_panel(); self._update_status(); self._update_undo_actions()
+        self.end_mark_drag()
+        label = self.history.undo()
+        if label:
+            self._autosave()
+            self.statusBar().showMessage(f"Отменено: {label}", 3000)
 
     def redo(self):
-        if not self._redo: return
-        self._history.append({"classes": copy.deepcopy(self.layers), "current_class": self.current_class,
-                              "base_fragments": [f.copy() for f in self.base_fragments]})
-        snap = self._redo.pop()
-        self.layers = snap["classes"]; self.current_class = snap["current_class"]
-        if "base_fragments" in snap: self.base_fragments = [f.copy() for f in snap["base_fragments"]]
-        self.media_duration_ms = self._base_duration() * 1000.0
-        self.class_combo.setCurrentIndex(self.current_class)
-        self.class_name.setText(self.layers[self.current_class]["name"])
-        self._audio_cache = None; self._pause_display_threshold_fraction = None; self._embedding_cache = None
-        self._rebuild_engine_timeline(); self.timeline_widget.set_waveform(self._build_project_waveform())
-        self._update_fragment_panel(); self._update_status(); self._update_undo_actions()
+        self.end_mark_drag()
+        label = self.history.redo()
+        if label:
+            self._autosave()
+            self.statusBar().showMessage(f"Возвращено: {label}", 3000)
 
     def _update_undo_actions(self):
-        if hasattr(self, "undo_action"):
-            self.undo_action.setEnabled(bool(self._history))
-            self.redo_action.setEnabled(bool(self._redo))
+        if not hasattr(self, "undo_action"):
+            return
+        for action, title, label in ((self.undo_action, "↶ Отменить", self.history.undo_label),
+                                     (self.redo_action, "↷ Вернуть", self.history.redo_label)):
+            action.setText(f"{title}: {label}" if label else title)
+            action.setEnabled(label is not None)
 
     def _on_class_changed(self, index: int):
         if index < 0 or index >= 10: return
@@ -1742,16 +1773,16 @@ class MainWindow(QMainWindow):
         self.class_name.setText(self.layers[index]["name"])
         self._sync_marks_to_timeline(); self._update_fragment_panel(); self._update_status()
 
+    @undoable("Переименовать класс")
     def _rename_class(self):
         text = self.class_name.text().strip()
         if not text: text = f"Класс {self.current_class + 1}"
-        if text != self.layers[self.current_class]["name"]:
-            self._push_history("Переименовать класс")
         self.layers[self.current_class]["name"] = text
         self.class_combo.setItemText(self.current_class, text)
         self.class_name.setText(text)
         self._autosave()
 
+    @undoable("Добавить метку")
     def add_mark(self):
         if not self.media_path: return
         marks = self.layers[self.current_class]["marks_ms"]
@@ -1759,7 +1790,6 @@ class MainWindow(QMainWindow):
         eps = self.settings.mark_deduplicate_ms
         if any(abs(m - t) < eps for m in marks):
             self.statusBar().showMessage("Рядом уже есть метка (минимальный интервал 20 мс).", 3000); return
-        self._push_history("Добавить метку")
         layer = self.layers[self.current_class]
         old_marks = list(layer["marks_ms"]); old_meta = copy.deepcopy(layer["fragments"])
         layer["marks_ms"].append(float(t)); layer["marks_ms"].sort()
@@ -1767,6 +1797,7 @@ class MainWindow(QMainWindow):
         self._reconcile_layer(layer, old_marks, old_meta)
         self._rebuild_engine_timeline(); self._update_fragment_panel(); self._update_status()
 
+    @undoable("Выделить фрагмент мышью")
     def create_fragment_from_selection(self, start_ms: float, end_ms: float) -> bool:
         """Create a fragment by adding the two mouse-selection boundaries.
 
@@ -1823,7 +1854,6 @@ class MainWindow(QMainWindow):
             )
             return False
 
-        self._push_history("Выделить фрагмент мышью")
         layer["marks_ms"] = marks
         self._reconcile_layer(layer, old_marks, old_meta)
         self._rebuild_engine_timeline()
@@ -1846,7 +1876,7 @@ class MainWindow(QMainWindow):
         if abs(marks[index] - value) < 0.1: return
         old = list(marks); meta = copy.deepcopy(layer["fragments"])
         if not getattr(self, "_mark_drag_history", False):
-            self._push_history("Переместить метку")
+            self.history.begin("Переместить метку")
             self._mark_drag_history = True
         marks[index] = value
         self._reconcile_layer(layer, old, meta)
@@ -1856,12 +1886,14 @@ class MainWindow(QMainWindow):
         self._update_fragment_panel(); self._update_status()
 
     def end_mark_drag(self):
-        self._mark_drag_history = False
+        if self._mark_drag_history:
+            self._mark_drag_history = False
+            self.history.commit()
 
+    @undoable("Удалить метку")
     def _delete_mark(self, index: int):
         layer = self.layers[self.current_class]
         if not 0 <= index < len(layer["marks_ms"]): return
-        self._push_history("Удалить метку")
         old = list(layer["marks_ms"]); meta = copy.deepcopy(layer["fragments"])
         del layer["marks_ms"][index]
         self._reconcile_layer(layer, old, meta)
@@ -1897,12 +1929,12 @@ class MainWindow(QMainWindow):
                 "index": idx, "start_ms": a, "end_ms": b, "duration_ms": b-a,
                 "meta": meta, "deleted_elsewhere": deleted_elsewhere}
 
+    @undoable("Изменить фрагмент")
     def set_fragment_flags(self, selected: bool | None = None, pause: bool | None = None,
                            deleted: bool | None = None, delete_mode: str | None = None,
                            _from_panel: bool = False):
         info = self.get_fragment_info()
         if not info: return
-        self._push_history("Изменить фрагмент")
         meta = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
         if selected is not None: meta["selected"] = bool(selected)
         if pause is not None: meta["pause"] = bool(pause)
@@ -1942,6 +1974,7 @@ class MainWindow(QMainWindow):
             return float(meta["target_duration_ms"])  # уже рассчитана при разметке
         return max(30.0, keep - 2.0 * float(self.settings.pause_safety_margin_ms))
 
+    @undoable("Удалить выбранные фрагменты")
     def delete_selected_fragments(self):
         layer = self.layers[self.current_class]
         intervals = list(zip(layer["marks_ms"][:-1], layer["marks_ms"][1:]))
@@ -1949,7 +1982,6 @@ class MainWindow(QMainWindow):
                     if layer["fragments"].get(_fragment_key(a, b), {}).get("selected")]
         if not selected:
             QMessageBox.information(self, "Удаление", "В текущем классе нет выбранных фрагментов."); return
-        self._push_history("Удалить выбранные фрагменты")
         mode = str(self.delete_mode.currentData())
         for a, b in selected:
             meta = self._get_meta(self.current_class, a, b)
@@ -1959,18 +1991,18 @@ class MainWindow(QMainWindow):
             if mode == "smooth": self._request_smoothing_replacement({"start_ms": a, "end_ms": b, "meta": copy.deepcopy(meta)})
         self._rebuild_engine_timeline(); self._update_fragment_panel(); self._update_status()
 
+    @undoable("Удалить все метки класса")
     def clear_class_marks(self):
         if not self.media_path: return
         if QMessageBox.question(self, "Убрать все фрагменты", "Удалить все метки и фрагменты текущего класса?") != QMessageBox.StandardButton.Yes:
             return
-        self._push_history("Удалить все метки класса")
         self.layers[self.current_class] = _default_layer(self.current_class)
         self.class_name.setText(self.layers[self.current_class]["name"])
         self._rebuild_engine_timeline(); self._update_fragment_panel(); self._update_status()
 
+    @undoable("Вернуть все фрагменты")
     def restore_all_deletions(self):
         if not self.media_path: return
-        self._push_history("Вернуть все фрагменты")
         for layer in self.layers:
             for meta in layer["fragments"].values():
                 meta["delete_mode"] = None; meta["target_duration_ms"] = None
@@ -1981,10 +2013,10 @@ class MainWindow(QMainWindow):
                     meta["smooth_replacement"] = False
         self._rebuild_engine_timeline(); self._update_fragment_panel(); self._update_status()
 
+    @undoable("Восстановить исходный фрагмент")
     def restore_original_fragment(self):
         info = self.get_fragment_info()
         if not info: return
-        self._push_history("Восстановить исходный фрагмент")
         meta = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
         meta.update(_default_meta())
         self._rebuild_engine_timeline(); self._update_fragment_panel(); self._update_status()
@@ -2104,6 +2136,7 @@ class MainWindow(QMainWindow):
         self._sync_fragment_controls(info)
         self.statusBar().showMessage(f"Фрагмент скопирован в буфер ({info['duration_ms']:.0f} мс)", 4000)
 
+    @undoable("Вырезать фрагмент")
     def cut_fragment(self):
         if not self.media_path: return
         info = self.get_fragment_info()
@@ -2112,9 +2145,9 @@ class MainWindow(QMainWindow):
             return
         start_ms, end_ms = info["start_ms"], info["end_ms"]
         package = self._capture_clipboard_package(start_ms, end_ms)
-        self._push_history("Вырезать фрагмент")
         self._fragment_clipboard = package
         self._remove_visual_range(start_ms, end_ms)
+        self._audio_cache = None; self._pause_display_threshold_fraction = None; self._embedding_cache = None
         self.media_duration_ms = self._base_duration() * 1000.0
         self._rebuild_engine_timeline()
         self.timeline_widget.set_waveform(self._build_project_waveform())
@@ -2123,12 +2156,12 @@ class MainWindow(QMainWindow):
         self._sync_fragment_controls(self.get_fragment_info())
         self._update_status()
 
+    @undoable("Вставить фрагмент")
     def paste_fragment(self):
         if not self.media_path: return
         if not self._fragment_clipboard:
             QMessageBox.information(self, "Вставка", "Буфер фрагментов пуст. Сначала скопируйте или вырежьте фрагмент.")
             return
-        self._push_history("Вставить фрагмент")
         try:
             new_cursor = self._insert_clipboard_package(self._fragment_clipboard, self.cursor_ms)
             self.set_cursor_ms(new_cursor)
@@ -2180,6 +2213,7 @@ class MainWindow(QMainWindow):
             layer["marks_ms"] = sorted(set(new_marks))
             self._reconcile_layer(layer, old_marks, old_meta)
 
+    @undoable("Вставить файл")
     def insert_file(self, path: str, at_ms: float | None = None,
                     label: str = "", media_kind: str = "auto") -> int:
         """Вставить файл в визуальный таймлайн. Внешнему коду нужен только путь."""
@@ -2193,7 +2227,6 @@ class MainWindow(QMainWindow):
             else: raise RuntimeError("Не удалось определить длительность вставляемого файла")
         position = self.cursor_ms if at_ms is None else float(at_ms)
         position = min(max(0.0, position), self._base_duration() * 1000.0)
-        self._push_history("Вставить файл")
         self._split_base_at(position / 1000.0)
         acc, insert_at = 0.0, len(self.base_fragments)
         for i, f in enumerate(self.base_fragments):
@@ -2233,6 +2266,7 @@ class MainWindow(QMainWindow):
                 w.setnchannels(1); w.setsampwidth(2); w.setframerate(int(sample_rate)); w.writeframes(pcm.tobytes())
         return self.insert_file(str(path), at_ms, label, "audio")
 
+    @undoable("Заменить фрагмент файлом")
     def replace_fragment_with_file(self, path: str, start_ms: float | None = None,
                                    end_ms: float | None = None,
                                    media_kind: str = "auto"):
@@ -2250,7 +2284,6 @@ class MainWindow(QMainWindow):
         if not Path(p).exists(): raise FileNotFoundError(p)
         kind = _infer_media_kind(p) if media_kind == "auto" else media_kind
         dur = self.timeline.probe_duration(p)
-        self._push_history("Заменить фрагмент файлом")
         meta = self._get_meta(info["class_index"], info["start_ms"], info["end_ms"])
         if kind == "audio":
             meta["audio_source"] = p; meta["audio_start"] = 0.0
@@ -2742,6 +2775,7 @@ class MainWindow(QMainWindow):
                 if action is not None:
                     action.setEnabled(bool(enabled))
 
+    @undoable("Изменить длительность сглаживания")
     def change_fragment_duration(self):
         info = self.get_fragment_info()
         if not info or info["meta"].get("delete_mode") not in {"accelerate", "smooth"}: return
@@ -2750,17 +2784,16 @@ class MainWindow(QMainWindow):
         current = info["meta"].get("target_duration_ms")
         if current is not None and abs(float(current) - value) < 0.5:
             self._update_fragment_panel(); return
-        self._push_history("Изменить длительность сглаживания")
         meta = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
         meta["target_duration_ms"] = value
         if meta.get("delete_mode") == "smooth": self._request_smoothing_replacement(info)
         self._rebuild_engine_timeline(); self._sync_waveform_duration()
         self._update_fragment_panel(); self._update_status()
 
+    @undoable("Исходная длительность")
     def restore_source_duration(self):
         info = self.get_fragment_info()
         if not info: return
-        self._push_history("Исходная длительность")
         meta = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
         meta["target_duration_ms"] = float(info["duration_ms"])
         if meta.get("delete_mode") == "smooth": self._request_smoothing_replacement(info)
@@ -2877,6 +2910,7 @@ class MainWindow(QMainWindow):
         action.setDefaultWidget(row)
         menu.addAction(action)
 
+    @undoable("Удаление фрагмента")
     def _set_delete_at(self, t_ms: float, mode: str, duration_ms: float | None = None):
         def command():
             info = self.get_fragment_info()
@@ -3019,6 +3053,7 @@ class MainWindow(QMainWindow):
         self._pause_rms_profile = pause_rms_profile(
             samples, sample_rate, self.settings.pause_frame_ms)
 
+    @undoable("Пометить паузы")
     def mark_pauses(self):
         if not self.media_path: return
         layer = self.layers[self.current_class]
@@ -3058,7 +3093,6 @@ class MainWindow(QMainWindow):
             if not markings:
                 self.statusBar().showMessage("Паузы найдены, но после защитных отступов нечего размечать.", 5000)
                 return
-            self._push_history("Пометить паузы")
             old_marks = list(layer["marks_ms"]); old_meta = copy.deepcopy(layer["fragments"])
             if replace:
                 layer["marks_ms"] = []; layer["fragments"] = {}
@@ -3233,6 +3267,7 @@ class MainWindow(QMainWindow):
                             step=self.settings.embedding_step_ms)
         return self._embedding_cache
 
+    @undoable("Кластеризация")
     def run_clustering(self, k: int | str = 4):
         if not self.media_path: return
         dlg = self._embedding_progress_dialog("Расчёт эмбеддингов и кластеризация")
@@ -3280,11 +3315,11 @@ class MainWindow(QMainWindow):
         self.set_cursor_ms(target)
         self.timeline_widget.update()
 
+    @undoable("Пометить кластер")
     def mark_cluster(self):
         cl = self._cluster_at(self.cursor_ms)
         if cl is None:
             QMessageBox.information(self, "Кластер", "Курсор не находится внутри кластера."); return
-        self._push_history("Пометить кластер")
         layer = self.layers[self.current_class]
         old, old_meta = list(layer["marks_ms"]), copy.deepcopy(layer["fragments"])
         for p in cl.pieces:
@@ -3297,6 +3332,7 @@ class MainWindow(QMainWindow):
         self.visible_cluster_id = cl.id
         self._rebuild_engine_timeline(); self._update_fragment_panel(); self._update_status()
 
+    @undoable("Группа похожих участков")
     def create_similar_group(self):
         if not self.media_path: return
         try:
@@ -3329,6 +3365,7 @@ class MainWindow(QMainWindow):
         self.set_cursor_ms(target)
         self.timeline_widget.update()
 
+    @undoable("Очистить группы")
     def clear_groups(self):
         self.similar_group = None
         self.timeline.highlights = [h for h in self.timeline.highlights if h.label != "similar"]
@@ -3417,6 +3454,7 @@ class MainWindow(QMainWindow):
             self._audio_cache = (merged, target_sr)
         return self._audio_cache
 
+    @undoable("Выровнять уровень")
     def apply_fragment_level(self, target_pct: float):
         info = self.get_fragment_info()
         if not info: return
@@ -3445,7 +3483,6 @@ class MainWindow(QMainWindow):
                 fragment_audio = np.asarray(project_audio[a:b], dtype=np.float32)
             if len(fragment_audio) == 0:
                 raise RuntimeError("Выбранный фрагмент не содержит аудиоданных")
-            self._push_history("Выровнять уровень")
             cfg = LevelSettings(target_pct=float(target_pct),
                                 pause_floor_pct=self.settings.pause_level_floor_pct,
                                 max_gain_db=self.settings.max_gain_db,
@@ -3473,10 +3510,10 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Выравнивание громкости", str(exc))
 
+    @undoable("Снять уровень")
     def reset_fragment_level(self):
         info = self.get_fragment_info()
         if not info: return
-        self._push_history("Снять уровень")
         m = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
         m["level_pct"] = None; m["gain_db"] = 0.0; m["show_level"] = False
         m["level_audio_path"] = None
@@ -3952,7 +3989,7 @@ class MainWindow(QMainWindow):
             self.cursor_ms = max(0.0, min(self.media_duration_ms, float(state.get("playhead_ms", 0.0))))
             self.settings.last_position_ms = self.cursor_ms
             self._sync_class_header()
-            self._history.clear(); self._redo.clear()
+            self.history.clear()
             self.cluster_report = self._project_cluster_from_dict(manifest.get("cluster_report"))
             if self.cluster_panel is not None:
                 if self.cluster_report is not None:
@@ -4192,6 +4229,7 @@ class MainWindow(QMainWindow):
                                 m.get("level_pct") or "", m.get("replacement_path") or m.get("audio_source") or ""])
         self.statusBar().showMessage(f"CSV экспортирован: {path}", 5000)
 
+    @undoable("Импорт меток")
     def import_marks(self):
         if not self.media_path: return
         path, _ = QFileDialog.getOpenFileName(self, "Импорт меток", "", "CSV (*.csv);;Все файлы (*.*)")
@@ -4204,7 +4242,6 @@ class MainWindow(QMainWindow):
                 ans = QMessageBox.question(self, "Импорт меток", "Заменить метки текущего класса? (Нет — добавить)")
                 replace = ans == QMessageBox.StandardButton.Yes
             else: replace = True
-            self._push_history("Импорт меток")
             old, old_meta = list(layer["marks_ms"]), copy.deepcopy(layer["fragments"])
             if replace: layer["marks_ms"] = []; layer["fragments"] = {}
             for r in rows:
@@ -4293,7 +4330,7 @@ class MainWindow(QMainWindow):
             self._merge_after_export = False
             QMessageBox.warning(self, "Объединение файлов", str(exc))
 
-    # --- undo / close ------------------------------------------------------
+    # --- close ---------------------------------------------------------------
     def closeEvent(self, event):
         try:
             self._autosave()
