@@ -119,7 +119,6 @@ try:
 
     class LevelPanel(QWidget):
         applyRequested = Signal(float)
-        resetRequested = Signal()
         showChanged = Signal(bool)
         recordRequested = Signal()
 
@@ -131,14 +130,12 @@ try:
             self.target.setValue(float(target_pct))
             self.show = QCheckBox("отображать уровень")
             self.apply_btn = QPushButton("Выровнять")
-            self.reset_btn = QPushButton("Снять уровень")
             self.record_btn = QPushButton("🎤 Заменить записью…")
             self.info = QLabel("Уровень не задан")
             for w in (QLabel("Уровень"), self.target, self.show, self.apply_btn,
-                      self.reset_btn, self.record_btn, self.info):
+                      self.record_btn, self.info):
                 row.addWidget(w)
             self.apply_btn.clicked.connect(lambda: self.applyRequested.emit(self.target.value()))
-            self.reset_btn.clicked.connect(self.resetRequested.emit)
             self.show.toggled.connect(self.showChanged.emit)
             self.record_btn.clicked.connect(self.recordRequested.emit)
 

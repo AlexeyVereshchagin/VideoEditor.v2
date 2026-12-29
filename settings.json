@@ -1,6 +1,6 @@
 {
-  "window_width": 1024,
-  "window_height": 756,
+  "window_width": 1536,
+  "window_height": 801,
   "video_height": 240,
   "reopen_last_file": true,
   "last_file": "E:\\Курс Промтинг\\Video\\LittleAgent.mp4",
@@ -9,9 +9,9 @@
     "E:\\VideoEditor\\DS New\\VideoEditor.v2\\debug_test.mp4"
   ],
   "recent_files_limit": 12,
-  "last_position_ms": 450749.95711929555,
-  "last_zoom_start_ms": 445748.11785098043,
-  "last_zoom_end_ms": 452261.44280827243,
+  "last_position_ms": 44.389632736459326,
+  "last_zoom_start_ms": 0.0,
+  "last_zoom_end_ms": 6513.324957292014,
   "playback_speed": 1.0,
   "autosave_interval_ms": 30000,
   "class_count": 10,

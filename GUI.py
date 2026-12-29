@@ -26,6 +26,7 @@ import time
 import traceback
 import uuid
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -93,6 +94,7 @@ def _default_meta() -> dict:
         "audio_start": 0.0,
         "audio_end": None,
         "level_audio_path": None,
+        "level_offset_ms": 0.0,   # смещение части внутри выровненного WAV
         "smooth_replacement": False,
         "label": "",
     }
@@ -103,6 +105,16 @@ def _copy_meta(value: dict | None) -> dict:
     if isinstance(value, dict):
         out.update(value)
     return out
+
+
+@contextmanager
+def _busy_cursor():
+    """Курсор ожидания на время длительной операции."""
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        yield
+    finally:
+        QApplication.restoreOverrideCursor()
 
 
 def _hms(ms: float) -> str:
@@ -460,6 +472,8 @@ class AnnotationTimelineWidget(TimelineWidget):
         super().set_waveform(wf)
         # Волна изменилась — RMS-профиль для уровня паузы нужно пересчитать.
         mw = self.main_window
+        mw._base_waveform = wf
+        mw._refresh_level_waveform()
         mw._pause_rms_profile = None
         mw._pause_display_threshold_fraction = None
         mw._pause_quiet_ranges = []
@@ -501,6 +515,28 @@ class AnnotationTimelineWidget(TimelineWidget):
         for y in (mid - fraction * scale, mid + fraction * scale):
             p.drawLine(0, int(round(y)), self.width(), int(round(y)))
         p.restore()
+
+    def _paint_target_level(self, p: QPainter):
+        """Целевой уровень: две симметричные линии внутри фрагмента под курсором."""
+        mw = self.main_window
+        wf = mw._base_waveform
+        if not mw.show_level_display or mw.level_panel is None or wf is None or not wf.samples.size:
+            return
+        found = mw._fragment_range_at()
+        if found is None:
+            return
+        _, a, b = found
+        x1 = int(round(self._time_to_x(a / 1000.0)))
+        x2 = int(round(self._time_to_x(b / 1000.0)))
+        h = self.height()
+        mid = h * 0.5
+        # Та же шкала, что у волны; проценты — от пика всей записи, как в АРУ.
+        amp = min(mid, mw._level_wave_fraction(mw.level_panel.target.value(), (a + b) / 2) * h * 0.36)
+        top, bottom = int(round(mid - amp)), int(round(mid + amp))
+        p.fillRect(x1, top, max(1, x2 - x1), bottom - top, QColor(255, 225, 58, 40))
+        p.setPen(QPen(QColor("#FFE13A"), 2))
+        p.drawLine(x1, top, x2, top)
+        p.drawLine(x1, bottom, x2, bottom)
 
     def paintEvent(self, event):
         # Base widget renders generic highlights; hide similarity groups without
@@ -569,14 +605,6 @@ class AnnotationTimelineWidget(TimelineWidget):
                     for sx in range(rect_x - h, rect_x + rect_w + h, 8):
                         p.drawLine(sx, h, sx + h, 0)
                     p.restore()
-            if (self.main_window.view_modules_visible.get("Уровни", True)
-                    and meta.get("level_pct") is not None and meta.get("show_level")):
-                # Ориентировочная цель в процентах от пика записи.
-                y = int(h * (0.5 - float(meta["level_pct"]) / 200.0))
-                p.setPen(QPen(QColor("#4C9BDD"), 1, Qt.PenStyle.DashLine))
-                p.drawLine(int(x1), y, int(x2), y)
-                p.fillRect(int(x1), h - 5, max(1, int(x2 - x1)), 4, QColor("#397FC5"))
-
         # Отображаем только реально помеченные паузы текущего класса.
         # Соседние части одной паузы объединяются, чтобы внутренние метки
         # не дробили подсветку и не создавали ложные границы интервала.
@@ -614,6 +642,8 @@ class AnnotationTimelineWidget(TimelineWidget):
                     p.drawLine(left, 1, right, 1)
                     p.drawLine(left, h - 2, right, h - 2)
                 p.restore()
+
+        self._paint_target_level(p)
 
         # Cursor stays visually on top of all annotation overlays.
         cx = self._time_to_x(self.cursor_vis)
@@ -881,6 +911,9 @@ class MainWindow(QMainWindow):
         self._last_mouse_ms: float | None = None
         self.show_pause_level = False
         self.show_level_display = False
+        self._base_waveform: WaveformData | None = None
+        self._level_audio: dict[str, tuple[np.ndarray, int]] = {}
+        self._source_peaks: dict[str, float] = {}
         self._mark_drag_history = False
 
         self.timeline = Timeline()
@@ -1091,7 +1124,6 @@ class MainWindow(QMainWindow):
         self.delete_mode.addItem("Вырезка", "cut")
         self.delete_mode.addItem("Ускорение", "accelerate")
         self.delete_mode.addItem("Сглаживание", "smooth")
-        self.btn_reset_fragment = QPushButton("Восстановить исходный фрагмент")
         self.duration_spin = QDoubleSpinBox(); self.duration_spin.setRange(30, 600000)
         self.duration_spin.setDecimals(0); self.duration_spin.setSuffix(" мс")
         self.duration_spin.setValue(self.settings.pause_keep_ms)
@@ -1104,7 +1136,7 @@ class MainWindow(QMainWindow):
         for w in (self.fragment_info, self.btn_delete, self.btn_restore, self.flag_selected,
                   self.flag_pause, self.delete_mode, self.duration_spin, self.btn_apply_duration,
                   self.btn_source_duration, self.btn_replace_file, self.btn_cut_fragment,
-                  self.btn_copy_fragment, self.btn_paste_fragment, self.btn_reset_fragment):
+                  self.btn_copy_fragment, self.btn_paste_fragment):
             layout.addWidget(w)
         self.btn_delete.clicked.connect(lambda: self.set_fragment_flags(deleted=True, delete_mode=str(self.delete_mode.currentData())))
         self.btn_restore.clicked.connect(lambda: self.set_fragment_flags(deleted=False))
@@ -1113,7 +1145,6 @@ class MainWindow(QMainWindow):
         self.duration_spin.valueChanged.connect(lambda _v: self.change_fragment_duration())
         self.flag_selected.toggled.connect(lambda v: self.set_fragment_flags(selected=v, _from_panel=True))
         self.flag_pause.toggled.connect(lambda v: self.set_fragment_flags(pause=v, _from_panel=True))
-        self.btn_reset_fragment.clicked.connect(self.restore_original_fragment)
         self.btn_apply_duration.clicked.connect(self.change_fragment_duration)
         self.btn_source_duration.clicked.connect(self.restore_source_duration)
         self.btn_replace_file.clicked.connect(self._choose_replacement_file)
@@ -1127,8 +1158,8 @@ class MainWindow(QMainWindow):
         self.level_panel = LevelPanel(self, self.settings.level_default_pct)
         if self.level_panel is not None:
             self.level_panel.applyRequested.connect(self.apply_fragment_level)
-            self.level_panel.resetRequested.connect(self.reset_fragment_level)
             self.level_panel.showChanged.connect(self._show_level_changed)
+            self.level_panel.target.valueChanged.connect(lambda _v: self.timeline_widget.update())
             self.level_panel.recordRequested.connect(self.record_replace)
             root.addWidget(self.level_panel)
 
@@ -1173,11 +1204,19 @@ class MainWindow(QMainWindow):
         for mode, spec in DELETE_MODES.items():
             action = self._action(
                 delete_mode_menu, spec["title"],
-                lambda checked=False, selected_mode=mode:
-                    self.set_fragment_flags(deleted=True, delete_mode=selected_mode)
+                lambda checked=False, selected_mode=mode: self._menu_delete(selected_mode)
             )
             action.setCheckable(True)
             self.delete_mode_actions[mode] = action
+        delete_mode_menu.addSeparator()
+        self.menu_duration = QDoubleSpinBox()
+        self.menu_duration.setRange(30, 600000)
+        self.menu_duration.setDecimals(0); self.menu_duration.setSuffix(" мс")
+        self._menu_duration_initial = self.menu_duration.value()
+        apply_button = QPushButton("Применить")
+        apply_button.clicked.connect(lambda: (fragment_menu.close(), self._menu_apply_duration()))
+        self._add_menu_row(delete_mode_menu, "Длительность", self.menu_duration, apply_button)
+        delete_mode_menu.aboutToShow.connect(self._prepare_menu_duration)
         self.fragment_actions["mark_delete"] = self._action(
             fragment_menu, "Пометить на удаление",
             lambda: self.set_fragment_flags(deleted=True, delete_mode="cut")
@@ -1338,9 +1377,7 @@ class MainWindow(QMainWindow):
             cache_file = self._embedding_cache_path()
             self._set_embedding_available(cache_file.exists())
             self._set_file_enabled(True)
-            self.show_pause_level = False
-            if self.pause_panel is not None:
-                self.pause_panel.show_level.setChecked(False)
+            self._hide_levels()
             self._update_undo_actions()
             self.mediaOpened.emit(str(p))
             self._update_fragment_panel()
@@ -1661,9 +1698,12 @@ class MainWindow(QMainWindow):
             covering = []
             for (s, e), meta in self._unpack_meta(old_meta).items():
                 if s <= a + 0.01 and e >= b - 0.01:
-                    covering.append(meta)
+                    covering.append((s, meta))
             if covering:
-                new_meta[key] = _copy_meta(covering[0])
+                s, meta = covering[0]
+                new_meta[key] = _copy_meta(meta)
+                if meta.get("level_audio_path"):
+                    new_meta[key]["level_offset_ms"] = float(meta.get("level_offset_ms") or 0.0) + a - s
             else:
                 overlapping = [m for (s, e), m in self._unpack_meta(old_meta).items() if e > a and s < b]
                 if overlapping:
@@ -1672,8 +1712,6 @@ class MainWindow(QMainWindow):
                     merged["pause"] = any(x.get("pause") for x in overlapping)
                     modes = [x.get("delete_mode") for x in overlapping if x.get("delete_mode")]
                     merged["delete_mode"] = "cut" if "cut" in modes else ("smooth" if "smooth" in modes else ("accelerate" if modes else None))
-                    levels = [x.get("level_pct") for x in overlapping if x.get("level_pct") is not None]
-                    if levels: merged["level_pct"] = levels[0]
                     gains = [float(x.get("gain_db", 0.0)) for x in overlapping]
                     merged["gain_db"] = float(np.mean(gains)) if gains else 0.0
                     new_meta[key] = merged
@@ -2011,14 +2049,6 @@ class MainWindow(QMainWindow):
                     meta["replacement_start"] = 0.0; meta["replacement_end"] = None
                     meta["audio_source"] = None; meta["audio_start"] = 0.0; meta["audio_end"] = None
                     meta["smooth_replacement"] = False
-        self._rebuild_engine_timeline(); self._update_fragment_panel(); self._update_status()
-
-    @undoable("Восстановить исходный фрагмент")
-    def restore_original_fragment(self):
-        info = self.get_fragment_info()
-        if not info: return
-        meta = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
-        meta.update(_default_meta())
         self._rebuild_engine_timeline(); self._update_fragment_panel(); self._update_status()
 
     # --- монтажный буфер CUT / COPY / PASTE -------------------------------
@@ -2432,9 +2462,15 @@ class MainWindow(QMainWindow):
                     if (meta.get("level_audio_path") and
                             meta.get("delete_mode") not in {"cut", "accelerate", "smooth"}):
                         f.audio_source = str(meta["level_audio_path"])
-                        f.audio_start = 0.0
                         level_duration = self.timeline.probe_duration(f.audio_source)
-                        f.audio_end = level_duration if level_duration > 0 else None
+                        if meta.get("audio_source"):   # выровнена звуковая замена
+                            f.audio_start = 0.0
+                            f.audio_end = level_duration if level_duration > 0 else None
+                        else:   # часть фрагмента берёт свой участок WAV
+                            interval_a = next(x[1] for x in metadata if x[3] is meta)
+                            f.audio_start = (float(meta.get("level_offset_ms") or 0.0)
+                                             + a_ms - interval_a) / 1000.0
+                            f.audio_end = f.audio_start + (b_ms - a_ms) / 1000.0
                         f.audio_muted = False
                     if meta.get("gain_db") is not None:
                         f.audio_gain_db = float(meta.get("gain_db", 0.0))
@@ -2444,6 +2480,7 @@ class MainWindow(QMainWindow):
                                  for m in self.layers[self.current_class]["marks_ms"]]
         self.timeline._source_durations = {f.source: max(f.end, self.timeline._source_durations.get(f.source, 0.0))
                                            for f in self.timeline.fragments}
+        self._refresh_level_waveform()
         self.timeline_widget._fit_view_if_needed()
         self.timeline_widget.set_cursor_vis(min(old_cursor, self.timeline.visual_duration()))
         self.timeline_widget.update()
@@ -2739,7 +2776,6 @@ class MainWindow(QMainWindow):
             "flag_selected": available,
             "flag_pause": available,
             "delete_mode": available,
-            "btn_reset_fragment": available,
             "btn_apply_duration": available and meta.get("delete_mode") in {"accelerate", "smooth"},
             "duration_spin": available and meta.get("delete_mode") in {"accelerate", "smooth"},
             "btn_source_duration": available and meta.get("target_duration_ms") is not None,
@@ -2755,7 +2791,8 @@ class MainWindow(QMainWindow):
                 widget.setEnabled(bool(enabled))
 
         if self.level_panel is not None:
-            self.level_panel.setEnabled(available)
+            for w in (self.level_panel.target, self.level_panel.apply_btn, self.level_panel.record_btn):
+                w.setEnabled(available)
 
         for mode, action in getattr(self, "delete_mode_actions", {}).items():
             action.setChecked(meta.get("delete_mode") == mode)
@@ -2864,8 +2901,10 @@ class MainWindow(QMainWindow):
             apply_button = QPushButton("Применить")
             apply_button.clicked.connect(apply_duration)
             self._add_menu_row(del_menu, "Длительность", duration, apply_button)
-            restore = menu.addAction("Вернуть исходный фрагмент")
-            restore.triggered.connect(lambda: self._restore_at(time_ms))
+            restore = menu.addAction("Вернуть")
+            restore.setEnabled(bool(current_mode))
+            restore.triggered.connect(lambda: self._run_fragment_command_at(
+                time_ms, lambda: self.set_fragment_flags(deleted=False)))
             menu.addSeparator()
             play = menu.addAction("Воспроизвести фрагмент")
             play.triggered.connect(lambda: self._play_fragment_at(time_ms))
@@ -2910,6 +2949,28 @@ class MainWindow(QMainWindow):
         action.setDefaultWidget(row)
         menu.addAction(action)
 
+    def _prepare_menu_duration(self):
+        info = self.get_fragment_info()
+        if not info: return
+        self.menu_duration.setRange(30, max(30.0, float(info["duration_ms"])))
+        self.menu_duration.setValue(float(info["meta"].get("target_duration_ms")
+                                          or self._target_duration_for(info["meta"])))
+        self._menu_duration_initial = self.menu_duration.value()
+
+    def _menu_delete(self, mode: str):
+        self.menu_duration.interpretText()
+        value = self.menu_duration.value()
+        self._set_delete_at(self.cursor_ms, mode,
+                            value if value != self._menu_duration_initial else None)
+
+    def _menu_apply_duration(self):
+        info = self.get_fragment_info()
+        if not info: return
+        self.menu_duration.interpretText()
+        mode = info["meta"].get("delete_mode")
+        self._set_delete_at(self.cursor_ms, mode if mode in {"accelerate", "smooth"} else "accelerate",
+                            self.menu_duration.value())
+
     @undoable("Удаление фрагмента")
     def _set_delete_at(self, t_ms: float, mode: str, duration_ms: float | None = None):
         def command():
@@ -2924,9 +2985,6 @@ class MainWindow(QMainWindow):
                 self._rebuild_engine_timeline(); self._sync_waveform_duration(); self._update_status()
 
         return self._run_fragment_command_at(t_ms, command)
-
-    def _restore_at(self, t_ms: float):
-        return self._run_fragment_command_at(t_ms, self.restore_original_fragment)
 
     def _run_fragment_command_at(self, t_ms: float, callback: Callable[[], Any]):
         old_cursor = self.cursor_ms
@@ -3384,6 +3442,8 @@ class MainWindow(QMainWindow):
 
     def _set_view_module_visibility(self, title: str, checked: bool, panel):
         self.view_modules_visible[title] = bool(checked)
+        if not checked and title in ("Паузы", "Уровни"):
+            self._hide_levels()
         if panel is not None:
             panel.setVisible(bool(checked))
         if hasattr(self, "timeline_widget"):
@@ -3459,65 +3519,57 @@ class MainWindow(QMainWindow):
         info = self.get_fragment_info()
         if not info: return
         try:
-            project_audio, sr = self._get_audio_cache()
-            project_peak = estimate_peak(project_audio)
-            if project_peak <= 1e-8:
-                raise RuntimeError("В проекте не найден звуковой сигнал для выравнивания")
-            meta = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
-            # Если у фрагмента уже есть отдельная звуковая замена, выравниваем её;
-            # иначе берём соответствующий диапазон объединённой исходной дорожки.
-            if meta.get("audio_source") and Path(meta["audio_source"]).exists():
-                raw, raw_sr = _read_media_audio(str(meta["audio_source"]))
-                if raw_sr != sr and len(raw):
-                    from scipy.signal import resample_poly
-                    import math as _math
-                    g = _math.gcd(int(raw_sr), int(sr))
-                    raw = resample_poly(raw, sr // g, raw_sr // g).astype(np.float32)
-                a = max(0, int(round(float(meta.get("audio_start") or 0.0) * sr)))
-                audio_end = meta.get("audio_end")
-                b = len(raw) if audio_end is None else min(len(raw), int(round(float(audio_end) * sr)))
-                fragment_audio = np.asarray(raw[a:b], dtype=np.float32)
-            else:
-                a = max(0, int(info["start_ms"] * sr / 1000.0))
-                b = min(len(project_audio), int(info["end_ms"] * sr / 1000.0))
-                fragment_audio = np.asarray(project_audio[a:b], dtype=np.float32)
-            if len(fragment_audio) == 0:
-                raise RuntimeError("Выбранный фрагмент не содержит аудиоданных")
-            cfg = LevelSettings(target_pct=float(target_pct),
-                                pause_floor_pct=self.settings.pause_level_floor_pct,
-                                max_gain_db=self.settings.max_gain_db,
-                                reference_peak=project_peak)
-            processed, curve = apply_level(fragment_audio, sr, cfg)
-            CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            output = CACHE_DIR / f"level_{uuid.uuid4().hex}.wav"
-            try:
-                import soundfile as sf
-                sf.write(str(output), processed, int(sr), subtype="PCM_16")
-            except Exception:
-                import wave
-                pcm = np.clip(np.rint(processed * 32767), -32768, 32767).astype("<i2")
-                with wave.open(str(output), "wb") as w:
-                    w.setnchannels(1); w.setsampwidth(2); w.setframerate(int(sr))
-                    w.writeframes(pcm.tobytes())
-            meta["level_pct"] = float(target_pct)
-            meta["gain_db"] = 0.0  # сама кривая уже применена к WAV
-            meta["level_audio_path"] = str(output)
-            meta["show_level"] = bool(self.level_panel.show.isChecked()) if self.level_panel else False
-            self._rebuild_engine_timeline(); self._sync_waveform_duration(); self._update_fragment_panel()
-            mean_gain = float(np.mean(20.0 * np.log10(np.maximum(curve, 1e-6)))) if len(curve) else 0.0
-            if self.level_panel:
-                self.level_panel.set_info(f"Цель {target_pct:.1f}% · среднее усиление {mean_gain:+.1f} dB")
+            with _busy_cursor():
+                project_audio, sr = self._get_audio_cache()
+                project_peak = estimate_peak(project_audio)
+                if project_peak <= 1e-8:
+                    raise RuntimeError("В проекте не найден звуковой сигнал для выравнивания")
+                meta = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
+                # Если у фрагмента уже есть отдельная звуковая замена, выравниваем её;
+                # иначе берём соответствующий диапазон объединённой исходной дорожки.
+                if meta.get("audio_source") and Path(meta["audio_source"]).exists():
+                    raw, raw_sr = _read_media_audio(str(meta["audio_source"]))
+                    if raw_sr != sr and len(raw):
+                        from scipy.signal import resample_poly
+                        import math as _math
+                        g = _math.gcd(int(raw_sr), int(sr))
+                        raw = resample_poly(raw, sr // g, raw_sr // g).astype(np.float32)
+                    a = max(0, int(round(float(meta.get("audio_start") or 0.0) * sr)))
+                    audio_end = meta.get("audio_end")
+                    b = len(raw) if audio_end is None else min(len(raw), int(round(float(audio_end) * sr)))
+                    fragment_audio = np.asarray(raw[a:b], dtype=np.float32)
+                else:
+                    a = max(0, int(info["start_ms"] * sr / 1000.0))
+                    b = min(len(project_audio), int(info["end_ms"] * sr / 1000.0))
+                    fragment_audio = np.asarray(project_audio[a:b], dtype=np.float32)
+                if len(fragment_audio) == 0:
+                    raise RuntimeError("Выбранный фрагмент не содержит аудиоданных")
+                cfg = LevelSettings(target_pct=float(target_pct),
+                                    pause_floor_pct=self.settings.pause_level_floor_pct,
+                                    max_gain_db=self.settings.max_gain_db,
+                                    reference_peak=project_peak)
+                processed, curve = apply_level(fragment_audio, sr, cfg)
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                output = CACHE_DIR / f"level_{uuid.uuid4().hex}.wav"
+                try:
+                    import soundfile as sf
+                    sf.write(str(output), processed, int(sr), subtype="PCM_16")
+                except Exception:
+                    import wave
+                    pcm = np.clip(np.rint(processed * 32767), -32768, 32767).astype("<i2")
+                    with wave.open(str(output), "wb") as w:
+                        w.setnchannels(1); w.setsampwidth(2); w.setframerate(int(sr))
+                        w.writeframes(pcm.tobytes())
+                meta["level_pct"] = float(target_pct)
+                meta["gain_db"] = 0.0  # сама кривая уже применена к WAV
+                meta["level_audio_path"] = str(output)
+                meta["level_offset_ms"] = 0.0
+                self._rebuild_engine_timeline(); self._sync_waveform_duration(); self._update_fragment_panel()
+                mean_gain = float(np.mean(20.0 * np.log10(np.maximum(curve, 1e-6)))) if len(curve) else 0.0
+                if self.level_panel:
+                    self.level_panel.set_info(f"Цель {target_pct:.1f}% · среднее усиление {mean_gain:+.1f} dB")
         except Exception as exc:
             QMessageBox.warning(self, "Выравнивание громкости", str(exc))
-
-    @undoable("Снять уровень")
-    def reset_fragment_level(self):
-        info = self.get_fragment_info()
-        if not info: return
-        m = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
-        m["level_pct"] = None; m["gain_db"] = 0.0; m["show_level"] = False
-        m["level_audio_path"] = None
-        self._rebuild_engine_timeline(); self._sync_waveform_duration(); self._update_fragment_panel()
 
     def toggle_level_display(self, checked: bool):
         self.show_level_display = bool(checked)
@@ -3556,16 +3608,79 @@ class MainWindow(QMainWindow):
         self.timeline_widget.update()
 
     def _show_level_changed(self, checked: bool):
-        info = self.get_fragment_info()
-        if info:
-            m = self._get_meta(self.current_class, info["start_ms"], info["end_ms"])
-            m["show_level"] = bool(checked)
-        self.timeline_widget.update()
-        # Отображение целевого уровня и уровня паузы взаимоисключающее.
+        self.show_level_display = bool(checked)
+        # Уровень громкости и уровень паузы взаимоисключающие.
         if checked and self.pause_panel:
             self.pause_panel.show_level.setChecked(False)
-            self.show_pause_level = False
-            self.pause_panel.status.setText("Отображается уровень фрагмента")
+        if checked and self.media_path:
+            with _busy_cursor():
+                for f in self.base_fragments:
+                    self._source_peak(f.source)
+        self.timeline_widget.update()
+
+    def _hide_levels(self):
+        """Снять обе галочки отображения уровня."""
+        self.show_level_display = self.show_pause_level = False
+        for box in (self.level_panel.show if self.level_panel else None,
+                    self.pause_panel.show_level if self.pause_panel else None):
+            if box is not None:
+                box.blockSignals(True); box.setChecked(False); box.blockSignals(False)
+        self.timeline_widget.update()
+
+    def _source_peak(self, path: str) -> float:
+        """Пик файла: по нему нормирована его часть волны."""
+        if path not in self._source_peaks:
+            try:
+                with _busy_cursor():
+                    self._source_peaks[path] = estimate_peak(_read_media_audio(path)[0])
+            except Exception:
+                self._source_peaks[path] = 0.0
+        return self._source_peaks[path]
+
+    def _level_wave_fraction(self, pct: float, position_ms: float) -> float:
+        """Уровень АРУ (% от пика проекта) в шкале волны под данной позицией."""
+        project = max((self._source_peak(f.source) for f in self.base_fragments), default=0.0)
+        acc, own = 0.0, 0.0
+        for f in self.base_fragments:
+            acc += f.duration * 1000.0
+            if position_ms < acc:
+                own = self._source_peak(f.source); break
+        return pct / 100.0 * (project / own if own > 1e-9 else 1.0)
+
+    def _refresh_level_waveform(self):
+        """Показать на волне результат выравнивания."""
+        base = self._base_waveform
+        if base is None:
+            return
+        paths = {m.get("level_audio_path") for layer in self.layers
+                 for m in layer["fragments"].values()} - {None}
+        samples, total = base.samples, base.duration
+        if paths and samples.size and total > 0:
+            samples = samples.copy()
+            visual = 0.0
+            for f in self.timeline.fragments:
+                lo = int(round(visual / total * len(samples)))
+                visual += f.duration
+                hi = min(len(samples), int(round(visual / total * len(samples))))
+                if f.audio_source not in paths or hi <= lo:
+                    continue
+                if f.audio_source not in self._level_audio:
+                    try:
+                        with _busy_cursor():
+                            self._level_audio[f.audio_source] = _read_media_audio(f.audio_source)
+                    except Exception:
+                        continue
+                audio, sr = self._level_audio[f.audio_source]
+                end = len(audio) if f.audio_end is None else int(round(f.audio_end * sr))
+                clip = np.abs(audio[int(round((f.audio_start or 0.0) * sr)):end])
+                clip = clip / max(self._source_peak(f.source), 1e-9)
+                if not clip.size:
+                    continue
+                edges = np.linspace(0, clip.size, hi - lo + 1).astype(int)
+                samples[lo:hi] = [clip[min(a, clip.size - 1):max(a + 1, b)].max()
+                                  for a, b in zip(edges[:-1], edges[1:])]
+        self.timeline_widget.waveform = WaveformData(samples, total)
+        self.timeline_widget.update()
 
     def _choose_replacement_file(self):
         info = self.get_fragment_info()
@@ -3583,7 +3698,8 @@ class MainWindow(QMainWindow):
         if RecordDialog is None:
             QMessageBox.warning(self, "Запись", "Qt Multimedia недоступен в текущей установке PySide6."); return
         try:
-            x, sr = self._get_audio_cache()
+            with _busy_cursor():
+                x, sr = self._get_audio_cache()
             before_a = max(0, int((info["start_ms"] - 1500) * sr / 1000.0))
             before_b = max(0, min(len(x), int(info["start_ms"] * sr / 1000.0)))
             after_a = max(0, min(len(x), int(info["end_ms"] * sr / 1000.0)))
@@ -4033,7 +4149,7 @@ class MainWindow(QMainWindow):
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 cache_path.write_bytes(embedding_bytes)
             self._set_embedding_available(bool(embedding_bytes is not None or self._embedding_cache_path().exists()))
-            self.show_pause_level = False
+            self._hide_levels()
             self._set_file_enabled(True)
             has_video = any(Path(f.source).suffix.lower() in VIDEO_EXTENSIONS or
                             Path(f.source).suffix.lower() in IMAGE_EXTENSIONS
