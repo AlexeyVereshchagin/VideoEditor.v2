@@ -56,7 +56,7 @@ if errorlevel 1 (
 )
 
 echo Installing PySide6, numpy, python-mpv, av...
-".venv\Scripts\python.exe" -m pip install PySide6 numpy python-mpv av
+".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 (
     echo ERROR: dependency install failed
     pause
@@ -65,7 +65,21 @@ if errorlevel 1 (
 echo.
 
 REM --------------------------------------------------
-REM [4] Check libmpv DLL in project root
+REM [4] Install embedding dependencies (PyTorch + Transformers)
+REM --------------------------------------------------
+echo Installing embedding dependencies (PyTorch and Transformers)...
+".venv\Scripts\python.exe" -m pip install -r requirements-embeddings.txt
+if errorlevel 1 (
+    echo.
+    echo ERROR: embedding dependencies could not be installed.
+    echo Check your internet connection and available disk space, then run install.bat again.
+    pause
+    exit /b 1
+)
+echo.
+
+REM --------------------------------------------------
+REM [5] Check libmpv DLL in project root
 REM --------------------------------------------------
 set DLL_OK=0
 if exist "libmpv-2.dll" set DLL_OK=1
@@ -112,7 +126,7 @@ for %%f in (libmpv-2.dll mpv-2.dll mpv-1.dll) do (
 echo.
 
 REM --------------------------------------------------
-REM [5] Verify python-mpv loads DLL from project root
+REM [6] Verify python-mpv loads DLL from project root
 REM --------------------------------------------------
 echo Verifying python-mpv...
 ".venv\Scripts\python.exe" -c "import os,sys; root=os.getcwd(); os.environ['PATH']=root+os.pathsep+os.environ.get('PATH',''); hasattr(os,'add_dll_directory') and os.add_dll_directory(root); import mpv; print('  import mpv: OK')"
@@ -133,7 +147,7 @@ echo.
 echo ==============================================
 echo   Install complete
 echo ==============================================
-echo   run.bat        - auto demo
+echo   run.bat        - start application
 echo   run_manual.bat - manual GUI
 echo.
 pause

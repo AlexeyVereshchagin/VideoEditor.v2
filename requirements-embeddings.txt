@@ -1,0 +1,4 @@
+# Необязательно: для WavLM-эмбеддингов и кластеризации из Clasters.py
+-r requirements.txt
+torch>=2.2
+transformers>=4.40

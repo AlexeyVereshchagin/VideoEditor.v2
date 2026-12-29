@@ -191,3 +191,5 @@ watch_later/
 # Файлы, создаваемые bat-скриптами / установщиком
 *.tmp
 *.bak
+cache/
+projects/

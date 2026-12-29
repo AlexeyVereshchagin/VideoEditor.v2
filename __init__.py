@@ -1,0 +1,1 @@
+"""VideoAnnotator application package."""
