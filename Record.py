@@ -243,7 +243,7 @@ try:
             if self.slot_ms and length_ms > self.slot_ms:
                 detail += " Запись длиннее фрагмента: при применении фрагмент будет удлинён."
             elif self.slot_ms and length_ms < self.slot_ms:
-                detail += " Запись короче фрагмента: остаток будет заполнен тишиной."
+                detail += " Запись короче фрагмента: перед вставкой можно выбрать, где её поставить."
             self.info.setText(detail)
 
         def _toggle_preview(self):
@@ -301,10 +301,6 @@ try:
             if self.raw is None:
                 return
             x = self._prepared(self.raw)
-            original_ms = len(x) * 1000.0 / self.sample_rate
-            if self.slot_ms > 0 and original_ms < self.slot_ms:
-                pad = int(round((self.slot_ms - original_ms) * self.sample_rate / 1000.0))
-                x = np.pad(x, (0, pad))
             self.result_audio = np.asarray(x, dtype=np.float32)
             self.result_sample_rate = self.sample_rate
             self.accept()

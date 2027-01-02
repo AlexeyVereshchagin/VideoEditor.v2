@@ -53,6 +53,7 @@ from Clasters import (cluster_embeddings, find_similar_windows, compute_embeddin
 from Level import LevelPanel, LevelSettings, apply_level, analyse_level, estimate_peak
 from Record import RecordDialog
 from Render import render_project, _render, _ffprobe
+import fit
 import levels
 from voice_client import VoiceClient
 from voice_gui import SpeakDialog, VoiceSettingsDialog
@@ -1003,6 +1004,7 @@ class MainWindow(QMainWindow):
         self.style_dialog = None
         self._level_audio: dict[str, tuple[np.ndarray, int]] = {}
         self._source_peaks: dict[str, float] = {}
+        self._fit_jobs: dict = {}
         self._mark_drag_history = False
 
         self.timeline = Timeline()
@@ -1920,6 +1922,7 @@ class MainWindow(QMainWindow):
                 meta.update(replacement_path=None, replacement_kind="", replacement_start=0.0,
                             replacement_end=None, audio_source=None, audio_start=0.0,
                             audio_end=None, smooth_replacement=False, smooth_key=None)
+            meta.pop("smooth_dirty", None)
         if new in ("audio", "picture", "level"):
             meta["delete_mode"] = None; meta["target_duration_ms"] = None
             drop_transition()
@@ -1927,6 +1930,7 @@ class MainWindow(QMainWindow):
             meta.update(level_audio_path=None, level_pct=None, level_offset_ms=0.0,
                         level_key=None, gain_db=0.0)
         if new == "squeeze":
+            meta.pop("fit", None)
             if not meta.get("smooth_replacement"):
                 meta.update(replacement_path=None, replacement_kind="",
                             replacement_start=0.0, replacement_end=None)
@@ -2246,6 +2250,10 @@ class MainWindow(QMainWindow):
         view, base = self._anchors[self.current_class], self._anchors[0]
         self.set_cursor_ms(levels.move_point(base, view, at))
         self._update_fragment_panel(); self._update_status()
+        marks = self.layers[self.current_class]["marks_ms"]
+        with self.history.record("Укладка замен"):
+            self._ask_fits(list(zip(marks, marks[1:])), adopt=False)
+            self._rebuild_engine_timeline()
 
     @undoable("Переименовать класс")
     def _rename_class(self):
@@ -2372,21 +2380,22 @@ class MainWindow(QMainWindow):
         right = marks[index + 1] - self.settings.mark_min_gap_ms if index + 1 < len(marks) else self.media_duration_ms
         value = min(max(float(new_ms), left), right)
         if abs(marks[index] - value) < 0.1: return
-        old = list(marks); meta = copy.deepcopy(layer["fragments"])
         if not getattr(self, "_mark_drag_history", False):
             self.history.begin("Переместить метку")
             self._mark_drag_history = True
+            # Считаем всегда от начала перетаскивания: ход туда-обратно ничего не теряет.
+            self._drag_start = (list(marks), copy.deepcopy(layer["fragments"]))
+        old, meta = self._drag_start[0], copy.deepcopy(self._drag_start[1])
         marks[index] = value
         # Фрагменты остаются теми же: назначенное им укладывается в новые границы.
+        # Длина результата сжатой паузы не меняется — меняется сжимаемый участок.
         moved = {}
         for (a, b), (na, nb) in zip(zip(old, old[1:]), zip(marks, marks[1:])):
             item = meta.get(_fragment_key(a, b))
             if item is None:
                 continue
-            if (a, b) != (na, nb):
+            if abs(a - na) > 0.001 or abs(b - nb) > 0.001:
                 item["level_offset_ms"] = 0.0
-                if item.get("target_duration_ms"):
-                    item["target_duration_ms"] = min(float(item["target_duration_ms"]), nb - na)
             moved[_fragment_key(na, nb)] = item
         layer["fragments"] = moved
         self._rebuild_engine_timeline()
@@ -2395,10 +2404,196 @@ class MainWindow(QMainWindow):
         self._update_fragment_panel(); self._update_status()
 
     def end_mark_drag(self):
-        if self._mark_drag_history:
+        if not self._mark_drag_history:
+            return
+        layer = self.layers[self.current_class]
+        old, now = self._drag_start[0], layer["marks_ms"]
+        changed = [(na, nb) for (a, b), (na, nb) in zip(zip(old, old[1:]), zip(now, now[1:]))
+                   if abs(a - na) > 0.001 or abs(b - nb) > 0.001]
+        try:
+            # Спрашиваем до переноса верхних уровней, чтобы отмена ничего не задела.
+            if not self._ask_fits(changed, adopt=True):
+                layer["marks_ms"] = list(self._drag_start[0])
+                layer["fragments"] = copy.deepcopy(self._drag_start[1])
+        finally:
             self._mark_drag_history = False
             self._rebuild_engine_timeline()     # перенести верхние уровни в тот же шаг
             self.history.commit()
+            self._update_fragment_panel(); self._update_status()
+
+    # --- укладка замены в изменённые границы --------------------------------
+    def _media_length(self, meta: dict, source: str, start: str, end: str) -> float:
+        last = meta.get(end)
+        if last is None:
+            last = self.timeline.probe_duration(str(meta[source]))
+        return max(0.0, float(last) - float(meta.get(start) or 0.0))
+
+    def _input_segments(self, pieces: list, a_ms: float, b_ms: float) -> list:
+        """Прежнее содержимое участка: [(файл, начало, конец)]."""
+        return [(e["source"], e["a"], e["b"])
+                for e in levels.cut_out(levels.from_pieces(pieces), a_ms, b_ms)]
+
+    def _has_sound(self, path: str) -> bool:
+        cache = self.__dict__.setdefault("_sound_cache", {})
+        if path not in cache:
+            cache[path] = _has_audio_stream(path)
+        return cache[path]
+
+    def _fit_plan(self, meta: dict, pieces: list, a_ms: float, b_ms: float) -> dict:
+        segments = self._input_segments(pieces, a_ms, b_ms)
+        video_path = meta.get("replacement_path")
+        image = bool(video_path) and meta.get("replacement_kind") == "image"
+        video_len = (self._media_length(meta, "replacement_path", "replacement_start", "replacement_end")
+                     if video_path and not image else None)
+        audio_len = (self._media_length(meta, "audio_source", "audio_start", "audio_end")
+                     if meta.get("audio_source") else None)
+        return fit.plan((b_ms - a_ms) / 1000.0, video_len, audio_len,
+                        any(self._is_picture(x[0]) for x in segments),
+                        any(self._has_sound(x[0]) for x in segments), image,
+                        bool(video_path) and video_path == meta.get("audio_source"), meta.get("fit"))
+
+    def _ask_fit(self, case: str, stretch: bool, a_ms: float, b_ms: float) -> str | None:
+        """Как уложить замену другой длины. None — отмена."""
+        box = QMessageBox(QMessageBox.Icon.Question, "Замена фрагмента", "", parent=self)
+        span = f"Фрагмент {_hms(a_ms)} – {_hms(b_ms)}."
+        if case == "short":
+            box.setText(f"{span}\nЗамена короче фрагмента. Куда её поставить?")
+            box.setInformativeText("Остальное время — пауза для звука, замирание для видео.")
+            titles = [("start", "В начало"), ("center", "В середину"), ("end", "В конец")]
+            if stretch:
+                titles.append(("stretch", "Ускорить видео"))
+        else:
+            box.setText(f"{span}\nЗамена длиннее фрагмента. Где оставить прежнее содержимое?")
+            box.setInformativeText("Остальное время — пауза для звука, замирание для видео.")
+            titles = [("start", "В начале"), ("center", "В середине"), ("end", "В конце")]
+            if stretch:
+                titles.append(("stretch", "Замедлить видео"))
+        buttons = {box.addButton(title, QMessageBox.ButtonRole.AcceptRole): mode for mode, title in titles}
+        box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return buttons.get(box.clickedButton())
+
+    def _ask_fits(self, bounds: list, adopt: bool) -> bool:
+        """Спросить про ещё не выбранные случаи. adopt — перевести на новые
+        правила и замены из старых проектов. False — пользователь отменил."""
+        layer = self.layers[self.current_class]
+        for a, b in bounds:
+            meta = layer["fragments"].get(_fragment_key(a, b))
+            if (not meta or meta.get("delete_mode") or meta.get("smooth_replacement")
+                    or not (meta.get("replacement_path") or meta.get("audio_source"))
+                    or (meta.get("fit") is None and not adopt)):
+                continue
+            choices = dict(meta.get("fit") or {})
+            layout = self._fit_plan(meta, self.view_fragments, a, b)
+            case = layout["case"]
+            if case and case not in choices:
+                mode = self._ask_fit(case, layout["stretch_allowed"], a, b)
+                if mode is None:
+                    return False
+                choices[case] = mode
+            meta["fit"] = choices
+        return True
+
+    def _fit_layout(self, meta: dict, pieces: list, a_ms: float, b_ms: float) -> dict:
+        """Файлы каналов на всю длину результата фрагмента. Чего ещё нет в кэше,
+        попадает в self._fit_jobs и строится перед воспроизведением."""
+        layout = self._fit_plan(meta, pieces, a_ms, b_ms)
+        total, slot = layout["total"], (b_ms - a_ms) / 1000.0
+        result = {"total": total, "video": None, "audio": None}
+        for name in ("video", "audio"):
+            channel = layout["channels"][name]
+            source, start = (("replacement_path", "replacement_start") if name == "video"
+                             else ("audio_source", "audio_start"))
+            own = None                      # (файл, начало, конец) или прежнее содержимое
+            if meta.get(source):
+                first = float(meta.get(start) or 0.0)
+                own = (str(meta[source]), first, first + channel["length"])
+            if name == "audio" and meta.get("level_audio_path"):
+                first = 0.0 if own else float(meta.get("level_offset_ms") or 0.0) / 1000.0
+                own = (str(meta["level_audio_path"]), first, first + (channel["length"] if own else slot))
+            if name == "video" and own and meta.get("replacement_kind") == "image":
+                own = (own[0], 0.0, total)
+            if not channel["pad"]:
+                result[name] = own
+                continue
+            segments = [own] if own else self._input_segments(pieces, a_ms, b_ms)
+            if name == "video" and not own and not any(self._is_picture(x[0]) for x in segments):
+                continue
+            spec = fit.job(name, segments, channel["lead"], total,
+                           self._output_format() if name == "video" else {})
+            output = fit.output_path(CACHE_DIR / "fit", spec)
+            if Path(output).is_file():
+                result[name] = (output, 0.0, total)
+            else:                           # пока не построен — показываем без пауз
+                self._fit_jobs[output] = (spec, a_ms, b_ms)
+                result[name] = own
+        return result
+
+    @staticmethod
+    def _apply_layout(f: Fragment, layout: dict, p0: float, p1: float):
+        """Отдать куску долю [p0, p1] уложенной замены."""
+        length = max(0.001, (p1 - p0) * layout["total"])
+        f.play_duration_override = length
+        f.speed = (f.end - f.start) / length
+        video, audio = layout["video"], layout["audio"]
+        if video:
+            path, a, b = video
+            f.playback_source = path
+            f.playback_start, f.playback_end = a + p0 * (b - a), a + p1 * (b - a)
+            f.speed = (f.playback_end - f.playback_start) / length
+            f.replacement_kind = "image" if _infer_media_kind(path) == "image" else "video"
+        if audio:
+            path, a, b = audio
+            f.audio_source = path
+            f.audio_start, f.audio_end = a + p0 * (b - a), a + p1 * (b - a)
+            f.audio_muted = False
+
+    def _build_fits(self, jobs: dict) -> bool:
+        if not jobs:
+            return True
+        dialog = QProgressDialog("Пересчитываю изменённые фрагменты…", "Отмена", 0, len(jobs), self)
+        dialog.setWindowModality(Qt.WindowModality.ApplicationModal); dialog.setMinimumDuration(0)
+        dialog.show()
+        try:
+            with _busy_cursor():
+                for number, (output, (spec, _a, _b)) in enumerate(jobs.items()):
+                    dialog.setValue(number); QApplication.processEvents()
+                    if dialog.wasCanceled():
+                        return False
+                    fit.build(output, spec)
+        except Exception as exc:
+            self._reject_operation(str(exc))
+            return False
+        finally:
+            dialog.close()
+        return True
+
+    def _ensure_derived(self, start_ms: float = 0.0, end_ms: float = float("inf")) -> bool:
+        """Пересчитать изменённое на участке перед воспроизведением или экспортом."""
+        def hit(a, b):
+            return a < end_ms - 0.5 and b > start_ms + 0.5
+        layer = self.layers[self.current_class]
+        dirty = [(a, b, meta) for (a, b), meta in self._unpack_meta(layer["fragments"]).items()
+                 if meta.get("smooth_dirty") and meta.get("delete_mode") in SMOOTH_MODES and hit(a, b)]
+        jobs = {out: job for out, job in self._fit_jobs.items() if hit(job[1], job[2])}
+        if not dirty and not jobs:
+            return True
+        for a, b, _meta in dirty:
+            self._build_transition(self.current_class, a, b, self.view_fragments)
+        done = self._build_fits(jobs)
+        self._rebuild_engine_timeline()
+        return done
+
+    def _build_transition(self, index: int, a: float, b: float, pieces: list):
+        meta = self.layers[index]["fragments"][_fragment_key(a, b)]
+        meta.pop("smooth_dirty", None)
+        self._derive_pieces = pieces
+        try:
+            self._request_smoothing_replacement({"class_index": index, "start_ms": a, "end_ms": b})
+        finally:
+            self._derive_pieces = None
+        if self._smooth_cancelled:
+            meta["smooth_dirty"] = True
 
     @undoable("Удалить метку")
     def _delete_mark(self, index: int):
@@ -2841,13 +3036,16 @@ class MainWindow(QMainWindow):
     @undoable("Заменить фрагмент файлом")
     def replace_fragment_with_file(self, path: str, start_ms: float | None = None,
                                    end_ms: float | None = None,
-                                   media_kind: str = "auto", with_audio: bool = False):
+                                   media_kind: str = "auto", with_audio: bool = False,
+                                   placement: str | None = None):
         """Назначить внешнюю медиа-подмену текущему интервалу разметки.
 
         Для видео/картинки подменяется изображение; для аудио назначается
         внешняя звуковая дорожка. Сама модель фрагмента и метки остаются на месте.
         with_audio: вместе с картинкой видео взять и его звук; фрагмент тогда
         длится столько же, сколько видео.
+        placement: "start" | "center" | "end" | "stretch" для замены другой
+        длины; без него спрашиваем пользователя.
         """
         info = self.get_fragment_info(start_ms if start_ms is not None else None)
         if info is None and start_ms is not None and end_ms is not None:
@@ -2861,7 +3059,8 @@ class MainWindow(QMainWindow):
         with_audio = with_audio and kind == "video"
         if with_audio and not _has_audio_stream(p):
             raise RuntimeError("В этом видео нет звука")
-        meta = self._get_meta(info["class_index"], info["start_ms"], info["end_ms"])
+        stored = self._get_meta(info["class_index"], info["start_ms"], info["end_ms"])
+        meta = _copy_meta(stored)       # пока не выбрана укладка, фрагмент не трогаем
         self._supersede(meta, "audio" if kind == "audio" or with_audio else "picture")
         if kind == "audio":
             meta["audio_source"] = p; meta["audio_start"] = 0.0
@@ -2873,6 +3072,15 @@ class MainWindow(QMainWindow):
             if with_audio:
                 meta["audio_source"] = p; meta["audio_start"] = 0.0
                 meta["audio_end"] = dur if dur > 0 else None
+        meta["fit"] = {}
+        layout = self._fit_plan(meta, self.view_fragments, info["start_ms"], info["end_ms"])
+        if layout["case"]:
+            mode = placement or self._ask_fit(layout["case"], layout["stretch_allowed"],
+                                              info["start_ms"], info["end_ms"])
+            if mode is None:
+                return None
+            meta["fit"] = {layout["case"]: mode}
+        stored.clear(); stored.update(meta)
         # Явная команда замены устанавливает материал напрямую; callback вызывается
         # только при назначении/изменении параметров режима «Сглаживание».
         self._rebuild_engine_timeline(); self._sync_waveform_duration()
@@ -3005,6 +3213,7 @@ class MainWindow(QMainWindow):
                      for a, b in zip(marks[:-1], marks[1:])]
         embed = index == self.current_class and self.subtitle_style.get("embed")
         composed = []
+        layouts: dict = {}
         visual_acc = 0.0
         number = 0
         for base in pieces:
@@ -3022,7 +3231,17 @@ class MainWindow(QMainWindow):
                 if number < len(intervals) and intervals[number][0] - 0.001 <= mid:
                     ia, ib, meta = intervals[number]
                     metadata = [(index, ia, ib, meta)]
+                placed = None
+                if metadata and meta.get("fit") is not None and not meta.get("delete_mode") and (
+                        meta.get("replacement_path") or meta.get("audio_source")):
+                    if (ia, ib) not in layouts:
+                        layouts[(ia, ib)] = self._fit_layout(meta, pieces, ia, ib)
+                    placed = layouts[(ia, ib)]
+                    metadata = [(index, ia, ib, dict(meta, replacement_path=None,
+                                                     audio_source=None, level_audio_path=None))]
                 f = self._compose_piece(base, metadata, start_vis_ms, end_vis_ms, a_ms, b_ms)
+                if placed:
+                    self._apply_layout(f, placed, (a_ms - ia) / (ib - ia), (b_ms - ia) / (ib - ia))
                 if (cues and not f.muted and base.source not in self._burned_pieces and (embed or any(x[3].get("burn_subtitles") for x in metadata))):
                     self._burn_piece(f, base, start_vis_ms, a_ms, b_ms, cues, embed)
                 composed.append((f, b_ms - a_ms))
@@ -3060,11 +3279,12 @@ class MainWindow(QMainWindow):
             else:
                 target_ms = float(meta.get("target_duration_ms") or self.settings.pause_keep_ms)
                 share = (b_ms - a_ms) / max(chosen[2] - chosen[1], 1e-9)
+                target_ms = min(target_ms, chosen[2] - chosen[1])   # не длиннее участка
                 target_ms = max(1.0, target_ms * min(1.0, share))
                 f.speed = max(1.0, (b_ms - a_ms) / target_ms)
                 f.audio_muted = True
                 f.play_duration_override = target_ms / 1000.0
-                if mode in SMOOTH_MODES and meta.get("replacement_path"):
+                if mode in SMOOTH_MODES and meta.get("replacement_path") and not meta.get("smooth_dirty"):
                     replacement = str(meta["replacement_path"])
                     repl_dur = self.timeline.probe_duration(replacement)
                     if repl_dur > 0:
@@ -3161,11 +3381,9 @@ class MainWindow(QMainWindow):
                 stale = meta.get("smooth_key") and meta["smooth_key"] != content
                 meta["smooth_key"] = content
                 if stale or (meta.get("smooth_replacement") and not (path and Path(path).exists())):
-                    self._derive_pieces = pieces
-                    try:
-                        self._request_smoothing_replacement({"class_index": index, "start_ms": a, "end_ms": b})
-                    finally:
-                        self._derive_pieces = None
+                    meta["smooth_dirty"] = True     # построим перед воспроизведением
+                if meta.get("smooth_dirty") and index < self.current_class:
+                    self._build_transition(index, a, b, pieces)     # нужен уровню выше
 
     def _sync_levels(self):
         """Пройти уровни снизу вверх: перенести метки и получить вход текущего."""
@@ -3198,7 +3416,13 @@ class MainWindow(QMainWindow):
                 cues = [dict(c, start_ms=levels.move_point(anchors[0], anchor, c["start_ms"]),
                              end_ms=levels.move_point(anchors[0], anchor, c["end_ms"]))
                         for c in self._cues]
+            self._fit_jobs = {}
             composed = self._compose(pieces, index, cues)
+            if real and self._fit_jobs:
+                if not self._build_fits(self._fit_jobs):
+                    raise RuntimeError("Пересчёт замен отменён")
+                self._fit_jobs = {}
+                composed = self._compose(pieces, index, cues)
             if real and self._subs_jobs:
                 for output, job in list(self._subs_jobs.items()):
                     self._burn().build(output, job, lambda: False)
@@ -3256,6 +3480,7 @@ class MainWindow(QMainWindow):
         self.timeline.clear()
         self._subs_jobs = {}
         cues = None if self.subtitles_hidden else self.subtitles
+        self._fit_jobs = {}
         for f, _length in self._compose(self.view_fragments, self.current_class, cues):
             self.timeline.add_fragment(f)
         self.timeline.markers = [Marker(m/1000.0, "", "#F0C33C")
@@ -3349,6 +3574,7 @@ class MainWindow(QMainWindow):
                    "end_ms": info.get("end_ms"), "class_index": info.get("class_index", self.current_class),
                    "fragment": copy.deepcopy(info)}
         old = self._get_meta(int(payload["class_index"]), float(payload["start_ms"]), float(payload["end_ms"]))
+        old.pop("smooth_dirty", None)
         if old.get("smooth_replacement"):
             old.update(replacement_path=None, smooth_replacement=False)
         self.replacementRequested.emit(payload)
@@ -3466,6 +3692,8 @@ class MainWindow(QMainWindow):
         else:
             if self.cursor_ms >= self.timeline.visual_duration() * 1000.0 - 1:
                 self.set_cursor_ms(0.0)
+            if not self._ensure_derived(self.cursor_ms):
+                return
             self.engine.play_from_vis(self.cursor_ms / 1000.0)
 
     def jump_to_start(self):
@@ -3484,6 +3712,8 @@ class MainWindow(QMainWindow):
         info = self.get_fragment_info(self.cursor_ms)
         if not info:
             self.statusBar().showMessage("Под курсором нет размеченного фрагмента.", 3000)
+            return
+        if not self._ensure_derived(float(info["start_ms"]), float(info["end_ms"])):
             return
         started = self.engine.play_visual_range(
             float(info["start_ms"]) / 1000.0,
@@ -3785,12 +4015,16 @@ class MainWindow(QMainWindow):
         # Запуск напрямую с указанной позиции. Не вызываем set_cursor_ms(),
         # поскольку он предварительно загружает кадр в paused-состоянии и
         # может перебить первый loadfile команды воспроизведения.
+        if not self._ensure_derived(float(t_ms)):
+            return
         self.engine.play_from_vis(float(t_ms) / 1000.0)
 
     def _start_at_speed(self, t_ms: float, speed: float):
         if not self.media_path:
             return
         self._select_playback_speed(speed)
+        if not self._ensure_derived(float(t_ms)):
+            return
         self.engine.play_from_vis(float(t_ms) / 1000.0)
 
     def _set_flag_at(self, t_ms: float, name: str, value: bool):
@@ -5335,6 +5569,8 @@ class MainWindow(QMainWindow):
 
     def _segments_for_export(self, burn: bool):
         """Куски для экспорта. Режим и галочка «Скрыть» на экране не меняются."""
+        if not self._ensure_derived():
+            raise RuntimeError("Пересчёт изменённых фрагментов не выполнен")
         embed, hidden = self.subtitle_style.get("embed", False), self.subtitles_hidden
         if embed == burn and not hidden:
             while self._subs_jobs: self._build_subtitle_clips()
