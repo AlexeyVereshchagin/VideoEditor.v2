@@ -31,9 +31,12 @@ def _unpack(blob: bytes) -> Any:
 
 class History:
     def __init__(self, capture: Callable[[], Any], restore: Callable[[Any], None],
-                 key: Callable[[Any], str], changed: Callable[[], None] | None = None):
+                 key: Callable[[Any], str], changed: Callable[[], None] | None = None,
+                 validate: Callable[[Any], str | None] | None = None,
+                 rejected: Callable[[str], None] | None = None):
         self._capture, self._restore, self._key = capture, restore, key
         self._changed = changed or (lambda: None)
+        self._validate, self._rejected = validate, rejected
         self._undo: list[tuple[str, bytes]] = []
         self._redo: list[tuple[str, bytes]] = []
         self._depth = 0
@@ -55,6 +58,11 @@ class History:
         label, old_key, blob = self._pending
         self._pending = None
         if self._key(self._capture()) != old_key:
+            error = self._validate(_unpack(blob)) if self._validate else None
+            if error:                       # откат запрещённой операции
+                self._restore(_unpack(blob))
+                self._rejected(error)
+                return
             self._undo.append((label, blob))
             self._redo.clear()
             self._changed()

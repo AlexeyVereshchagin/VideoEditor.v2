@@ -193,3 +193,6 @@ watch_later/
 *.bak
 cache/
 projects/
+
+# модели нейросетей
+models/

@@ -48,7 +48,8 @@ class AppSettings:
     pause_keep_ms: float = 300.0
     pause_frame_ms: float = 10.0
     pause_merge_gap_ms: float = 20.0
-    pause_mode: str = "cut"  # cut | accelerate | smooth
+    pause_auto_mode: bool = False   # режим каждой паузы выбирается по кадрам
+    pause_mode: str = "cut"  # cut | accelerate | motion | rife
 
     # Clustering / embeddings
     embedding_model: str = "microsoft/wavlm-base-plus"
@@ -60,6 +61,10 @@ class AppSettings:
     cluster_rms_filter: float = 0.05
     cluster_piece_ms: float = 250.0
     cluster_similarity_distance: float = 0.5
+
+    # Text-to-speech
+    voice_name: str = ""
+    voice_language: str = "ru"
 
     # Audio level / recording
     level_default_pct: float = 60.0
@@ -85,7 +90,9 @@ class AppSettings:
         self.pause_keep_ms = max(30.0, float(self.pause_keep_ms))
         self.pause_frame_ms = min(100.0, max(2.0, float(self.pause_frame_ms)))
         self.pause_merge_gap_ms = max(0.0, float(self.pause_merge_gap_ms))
-        if self.pause_mode not in {"cut", "accelerate", "smooth"}:
+        if self.pause_mode in ("smooth", "fade"):
+            self.pause_mode = "motion"
+        if self.pause_mode not in {"cut", "accelerate", "motion", "rife"}:
             self.pause_mode = "cut"
         self.playback_speed = min(3.0, max(0.1, float(self.playback_speed)))
         self.autosave_interval_ms = max(5000, int(self.autosave_interval_ms))

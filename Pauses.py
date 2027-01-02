@@ -3,7 +3,7 @@
 Режимы:
   cut        — пометить внутреннюю часть паузы, оставив защитные поля по краям;
   accelerate — пометить внутреннюю часть паузы и при экспорте ускорить;
-  smooth     — то же, что accelerate, но дополнительно запросить внешний видеоряд.
+  motion, rife — сжать и заменить картинку переходом (см. smoother.py).
 
 Модуль не зависит от GUI и может использоваться отдельно.
 """
@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Iterable, Literal
 import numpy as np
 
-PauseMode = Literal["cut", "accelerate", "smooth"]
+PauseMode = Literal["cut", "accelerate", "motion", "rife"]
 
 @dataclass(frozen=True)
 class PauseInterval:
@@ -171,7 +171,7 @@ def make_pause_markings(pauses: Iterable[PauseInterval], mode: PauseMode = "cut"
     как минимальная длительность, а для ускорения/сглаживания — как верхняя
     целевая длительность, чтобы короткие паузы не растягивались.
     """
-    if mode not in {"cut", "accelerate", "smooth"}:
+    if mode not in {"cut", "accelerate", "motion", "rife"}:
         raise ValueError(f"Неизвестный режим обработки пауз: {mode}")
     keep = max(30.0, float(keep_ms))
     margin = max(0.0, float(margin_ms))
@@ -283,7 +283,8 @@ try:
             self.mode = QComboBox()
             self.mode.addItem("Вырезка", "cut")
             self.mode.addItem("Ускорение", "accelerate")
-            self.mode.addItem("Сглаживание", "smooth")
+            self.mode.addItem("По движению", "motion")
+            self.mode.addItem("RIFE / оптический поток", "rife")
             self.mode.setCurrentIndex(max(0, self.mode.findData(mode)))
             self.show_level = QCheckBox("уровень паузы")
             self.show_level.setToolTip(

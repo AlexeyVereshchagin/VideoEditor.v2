@@ -242,14 +242,16 @@ def compute_embeddings(samples: np.ndarray, sample_rate: int,
     # пытаться дополнительно разрешить tokenizer-файлы, которых у базовой
     # модели microsoft/wavlm-base-plus нет. AutoFeatureExtractor загружает
     # непосредственно preprocessor_config.json и не требует tokenizer.
+    from models import ensure_model
+    model_path = ensure_model(model_name)
     try:
-        processor = AutoFeatureExtractor.from_pretrained(model_name)
+        processor = AutoFeatureExtractor.from_pretrained(model_path)
     except Exception as exc:
         raise RuntimeError(
             f"Не удалось загрузить обработчик аудио модели '{model_name}': {exc}"
         ) from exc
     try:
-        model = AutoModel.from_pretrained(model_name)
+        model = AutoModel.from_pretrained(model_path)
     except Exception as exc:
         raise RuntimeError(
             f"Не удалось загрузить веса модели '{model_name}': {exc}"

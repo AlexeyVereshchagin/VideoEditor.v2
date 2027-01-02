@@ -717,7 +717,7 @@ class TimelineWidget(QWidget):
         return self.view_start + x / self.width() * (self.view_end - self.view_start)
 
     def paintEvent(self, event) -> None:
-        p = QPainter(self)
+        p = QPainter(getattr(self, "_canvas", None) or self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, QColor("#1e1e1e"))
@@ -810,18 +810,19 @@ class TimelineWidget(QWidget):
                     p.setPen(QColor(m.color))
                     p.drawText(int(x) + 3, 30, m.label)
 
-        # курсор
-        cx = self._time_to_x(self.cursor_vis)
-        p.setPen(QPen(QColor("#ffffff"), 2))
-        p.drawLine(int(cx), 0, int(cx), h)
-        p.setBrush(QBrush(QColor("#ffffff")))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawPolygon(
-            QPolygonF([
-                QPointF(cx - 5, 0),
-                QPointF(cx + 5, 0),
-                QPointF(cx, 8),
-            ])
+        if getattr(self, "_canvas", None) is None:      # в кэш курсор не рисуется
+            # курсор
+            cx = self._time_to_x(self.cursor_vis)
+            p.setPen(QPen(QColor("#ffffff"), 2))
+            p.drawLine(int(cx), 0, int(cx), h)
+            p.setBrush(QBrush(QColor("#ffffff")))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawPolygon(
+                QPolygonF([
+                    QPointF(cx - 5, 0),
+                    QPointF(cx + 5, 0),
+                    QPointF(cx, 8),
+                ])
         )
 
     # мышь
@@ -946,6 +947,7 @@ class VideoEngine(QObject):
                     input_vo_keyboard=False,
                     keep_open="yes",
                     gapless_audio="yes",
+                    prefetch_playlist="yes",     # следующий файл открывается заранее
                     hr_seek="yes",
                     # Не менять размер встроенного окна при переходе между
                     # файлами с разным разрешением/соотношением сторон.
